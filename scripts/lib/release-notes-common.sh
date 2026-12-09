@@ -7,6 +7,19 @@ set -euo pipefail
 # UI Helpers
 # ============================================================================
 
+# Epoch seconds for an ISO-8601 time such as 2026-12-03T12:00:00Z or Jira's
+# 2026-12-03T07:00:00.000-0500. Date-only labels mean midnight UTC, and
+# zoneless times use UTC. jq also works on macOS and rejects impossible times.
+iso_epoch() {
+  TZ=UTC jq -ner --arg t "$1" '
+    $t | if length == 10 then . + "T00:00:00Z" else . end |
+    capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})?$") |
+    (.d + "Z" | fromdateiso8601) as $utc | select(($utc | todate) == .d + "Z") |
+    (.z // "Z") as $z | if $z == "Z" then $utc else
+      ($z[1:3] | tonumber) as $h | ($z[-2:] | tonumber) as $m | select($h < 24 and $m < 60) |
+      $utc - (if ($z | startswith("-")) then -1 else 1 end) * ($h * 3600 + $m * 60) end'
+}
+
 # Print section banner
 banner() {
   echo ""
@@ -49,6 +62,7 @@ calculate_acm_version() {
 # Args: $1=pscomponent (e.g., rhacm2/submariner-operator-rhel9)
 #       $2=version-dash (e.g., 0-22)
 # Returns: component-name (e.g., submariner-operator-0-22)
+#          submariner-bundle-0-22 for the operator bundle's trackers
 #          "EXCLUDE" for submariner-addon (built separately)
 #          "UNKNOWN" for unrecognized components
 map_component_name() {
@@ -64,6 +78,9 @@ map_component_name() {
       ;;
     "rhacm2/submariner-addon-rhel9")
       echo "EXCLUDE"  # Built separately in ACM/MCE - don't include
+      ;;
+    "rhacm2/submariner-operator-bundle")
+      echo "submariner-bundle-${VERSION_DASH}"
       ;;
     "rhacm2/submariner-rhel9-operator")
       # Alternative label format for operator (rhel9 in middle)
@@ -181,16 +198,17 @@ query_jira() {
 # Jira Issue View with Retry
 # ============================================================================
 # Wrapper for acli jira workitem view with retry logic
-# Args: $1=issue_key, $@=additional arguments (e.g., --fields "...")
+# Args: $1=issue_key, $2=required array field, remaining arguments passed to acli
 # Returns: JSON object from acli (stdout)
 # Exits: 1 if both attempts fail
 view_jira() {
-  local ISSUE_KEY="$1"
-  shift
+  local ISSUE_KEY="$1" REQUIRED_ARRAY="$2"
+  shift 2
   local OUTPUT
 
   for ATTEMPT in 1 2; do
-    if OUTPUT=$(timeout "${ACLI_TIMEOUT:-30}" acli jira workitem view "$ISSUE_KEY" "$@" --json </dev/null); then
+    if OUTPUT=$(timeout "${ACLI_TIMEOUT:-30}" acli jira workitem view "$ISSUE_KEY" "$@" --json </dev/null) &&
+      jq -se --arg field "$REQUIRED_ARRAY" 'length == 1 and (.[0].fields[$field] | type == "array")' <<< "$OUTPUT" >/dev/null 2>&1; then
       echo "$OUTPUT"
       return 0
     fi
@@ -248,8 +266,23 @@ update_stage_yaml_data_section() {
     # Extract everything before "  data:" (excluding the data: line itself)
     sed -n '1,/^  data:/p' "$STAGE_YAML" | head -n -1 > "$TMPFILE"
 
-    # Add new releaseNotes section
-    echo "$RELEASE_NOTES_YAML" >> "$TMPFILE"
+    # Keep other spec.data keys (e.g. stage skipFilter): lines of the old data block at
+    # 4-space key level other than releaseNotes, with their nested lines.
+    local KEEP_YAML
+    KEEP_YAML=$(tail -n +"$((DATA_LINE + 1))" "$STAGE_YAML" | awk '
+      /^  [^ #]/ { exit }
+      /^    [^ #]/ { keep = ($0 !~ /^    releaseNotes:/) }
+      /^    #/ { keep = 0 }
+      keep { print }')
+
+    # Add new releaseNotes section (data: header, kept keys, then the notes)
+    if [[ -n "$KEEP_YAML" ]]; then
+      echo "${RELEASE_NOTES_YAML%%$'\n'*}" >> "$TMPFILE"
+      echo "$KEEP_YAML" >> "$TMPFILE"
+      echo "${RELEASE_NOTES_YAML#*$'\n'}" >> "$TMPFILE"
+    else
+      echo "$RELEASE_NOTES_YAML" >> "$TMPFILE"
+    fi
 
     # Find next key at same indentation (2 spaces - spec level)
     local NEXT_KEY_LINE
@@ -265,6 +298,14 @@ update_stage_yaml_data_section() {
     # YAML has no data: section - append new section at end
     cp "$STAGE_YAML" "$TMPFILE"
     echo "$RELEASE_NOTES_YAML" >> "$TMPFILE"
+  fi
+
+  # Fail closed if the rewrite lost skipFilter (unusual data layouts): keep the original
+  if [[ "$(yq '(.spec.data // {}) | has("skipFilter")' "${STAGE_YAML}.bak")" == "true" ]] &&
+     [[ "$(yq '(.spec.data // {}) | has("skipFilter")' "$TMPFILE")" != "true" ]]; then
+    echo "❌ ERROR: updating release notes would drop spec.data.skipFilter; stage YAML left unchanged" >&2
+    echo "Edit spec.data.releaseNotes by hand, keeping skipFilter." >&2
+    return 1
   fi
 
   # Replace original with updated
@@ -405,8 +446,13 @@ build_release_notes_yaml() {
     releaseNotes:
       type: $RELEASE_TYPE
       issues:
-        fixed:
+        fixed:"
+  if [[ -n "$ISSUES_FIXED_YAML" ]]; then
+    YAML+="
 $ISSUES_FIXED_YAML"
+  else
+    YAML+=" []"
+  fi
 
   if [[ -n "$CVES_YAML" ]]; then
     YAML+="
