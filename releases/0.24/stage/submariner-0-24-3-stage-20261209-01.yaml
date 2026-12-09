@@ -2,13 +2,13 @@
 apiVersion: appstudio.redhat.com/v1alpha1
 kind: Release
 metadata:
-  name: submariner-0-24-3-stage-20261126-04
+  name: submariner-0-24-3-stage-20261209-01
   namespace: submariner-tenant
   labels:
     release.appstudio.openshift.io/author: 'dfarrell07'
 spec:
   releasePlan: submariner-release-plan-stage-0-24
-  snapshot: submariner-0-24-20261126-124209-000
+  snapshot: submariner-0-24-20261206-091206-000
   data:
     releaseNotes:
       type: RHSA
